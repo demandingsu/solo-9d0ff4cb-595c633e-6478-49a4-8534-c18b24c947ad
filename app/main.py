@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 
 from . import services
 from .database import db_cursor, init_db
+from .plate_router import router as plate_router
 from .schemas import (
     CombinedRequest,
     ConfirmRequest,
@@ -29,14 +30,21 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="街道投递复核 API",
+    title="街道投递复核 + 换挂牌作业 API",
     description=(
-        "街道改号后的投递复核：信封门牌按新旧版对照解析，唯一命中才出单，"
-        "同号歧义列候选，整批更正重号即退回，确认时校验投递点与现门牌。"
+        "街道改号后的两套业务：\n"
+        "1) 投递复核：信封门牌按新旧版对照解析，唯一命中才出单，同号歧义列候选，"
+        "整批更正重号即退回，确认时校验投递点与现门牌；\n"
+        "2) 换挂牌作业（/api/plate）：工长选已生效对照批次开工，旧版为起初实挂号、"
+        "新版为目标；领换挂单占本户与目标号，目标号被别户挂着或被别单占用则等待；"
+        "互换成环可先领摘牌单破环，全街最多一户暂时无牌；凭单号完工才改实挂牌号，"
+        "未动工可撤单并解除占用，撤过的单再报完工拒绝。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
+
+app.include_router(plate_router)
 
 
 @app.get("/", include_in_schema=False)
@@ -48,7 +56,14 @@ def root():
 def health():
     with db_cursor() as conn:
         batch_id = services.active_batch_id(conn)
-    return {"status": "ok", "active_batch_id": batch_id}
+        job = conn.execute(
+            "SELECT job_no FROM plate_jobs WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "status": "ok",
+        "active_batch_id": batch_id,
+        "active_plate_job_no": job["job_no"] if job else None,
+    }
 
 
 # ---------- 门牌解析 / 出单 ----------

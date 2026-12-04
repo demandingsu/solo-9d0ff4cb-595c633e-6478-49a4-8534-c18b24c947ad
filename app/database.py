@@ -58,12 +58,65 @@ CREATE TABLE IF NOT EXISTS orders (
     FOREIGN KEY (batch_id) REFERENCES correction_batches (id)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_mail ON orders (mail_no);
+
+-- ---------- 换挂牌作业（一条街一次作业） ----------
+
+-- 工长选定一个已生效对照批次开工：old=起初实挂牌号，new=目标号
+CREATE TABLE IF NOT EXISTS plate_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_no      TEXT NOT NULL UNIQUE,
+    batch_id    INTEGER NOT NULL,
+    street      TEXT,
+    status      TEXT NOT NULL CHECK (status IN ('active', 'closed')),
+    note        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    closed_at   TEXT,
+    FOREIGN KEY (batch_id) REFERENCES correction_batches (id)
+);
+
+-- 各投递点的实挂牌状态：current_house 为 NULL 表示该户暂时无牌（摘牌已完工待补挂）
+CREATE TABLE IF NOT EXISTS plate_state (
+    job_id        INTEGER NOT NULL,
+    point         TEXT NOT NULL,
+    initial_house TEXT NOT NULL,   -- 旧版号：开工时起初的实挂牌号
+    target_house  TEXT NOT NULL,   -- 新版号：目标
+    current_house TEXT,            -- 现行实挂牌号；仅凭完工报工改变
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (job_id, point),
+    FOREIGN KEY (job_id) REFERENCES plate_jobs (id)
+);
+
+-- 换挂单(swap，开工时每个变化点一张 available) / 摘牌单(removal，领用时即建即领)
+CREATE TABLE IF NOT EXISTS plate_orders (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no      TEXT NOT NULL UNIQUE,
+    job_id        INTEGER NOT NULL,
+    point         TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('swap', 'removal')),
+    initial_house TEXT NOT NULL,    -- 该户旧版（起初实挂）号
+    target_house  TEXT,             -- swap 的新版目标号；removal 为 NULL
+    removed_house TEXT,             -- 摘牌完工时实际摘下的号牌
+    status        TEXT NOT NULL
+        CHECK (status IN ('available', 'claimed', 'completed', 'cancelled')),
+    reissue_of    TEXT,             -- 撤换挂单后补发的新单指向被撤旧单号
+    reason        TEXT,             -- 领单/摘牌时填写的原因
+    cancel_reason TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    claimed_at    TEXT,
+    completed_at  TEXT,
+    cancelled_at  TEXT,
+    FOREIGN KEY (job_id) REFERENCES plate_jobs (id)
+);
+CREATE INDEX IF NOT EXISTS idx_plate_orders_job ON plate_orders (job_id);
+CREATE INDEX IF NOT EXISTS idx_plate_orders_point ON plate_orders (job_id, point);
+CREATE INDEX IF NOT EXISTS idx_plate_orders_status ON plate_orders (status);
 """
 
 
 def get_connection() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -83,9 +136,36 @@ def db_cursor(commit: bool = False):
         conn.close()
 
 
+@contextmanager
+def write_transaction():
+    """写事务：BEGIN IMMEDIATE 立即取 SQLite 写锁。
+
+    领单/完工/撤单的“检查占用 -> 落状态”在同一事务内完成，
+    多线程或多请求并发领同一资源时由写锁串行化，避免超占。
+    """
+    conn = get_connection()
+    conn.isolation_level = None  # 显式事务，由下面的 BEGIN/COMMIT 控制
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def init_db(seed: bool = True) -> None:
     with db_cursor(commit=True) as conn:
         conn.executescript(SCHEMA)
+        # 轻量补列：兼容换牌功能早期版本已建的 plate_orders 表（Docker 命名卷持久化）
+        plate_cols = {r["name"] for r in conn.execute("PRAGMA table_info(plate_orders)")}
+        if plate_cols and "reason" not in plate_cols:
+            conn.execute("ALTER TABLE plate_orders ADD COLUMN reason TEXT")
         if seed and conn.execute("SELECT COUNT(*) FROM house_mapping").fetchone()[0] == 0:
             _seed(conn)
 
