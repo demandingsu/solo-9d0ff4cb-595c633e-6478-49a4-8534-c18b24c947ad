@@ -1,0 +1,22 @@
+services:
+  delivery-review:
+    build: .
+    container_name: street-delivery-review
+    ports:
+      - "8000:8000"
+    environment:
+      DELIVERY_DB: /data/delivery.db
+    volumes:
+      - delivery-data:/data
+      # 自测目录只读挂入，容器内可执行：pytest tests/ -v
+      - ./tests:/app/tests:ro
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  delivery-data:
